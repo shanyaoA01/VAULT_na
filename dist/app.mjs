@@ -69,7 +69,7 @@ async function refreshEstimates(){
 let measurements={records:{}};
 let estimates=null,estimateTimer,stack3d,stack3dLoading,canvasMode='2d',previewAvailable=false;
 let committedState=null,checkpointBackup=null;
-let roofEntries=[],cat,lookup,fileMeta,state,selected=null,local=false,linkedFiles=new Map(),kind='drawer',family='all',height='all',depth='3',view='front',dims=true,magnet=true,history=[],future=[],drag=null,box=[-120,-480,650,570],homeBox=[-120,-480,650,570],bomTab='parts',toastTimer,exporting=false;
+let roofEntries=[],cat,lookup,fileMeta,state,selected=null,local=false,localService=false,libraryInfo=null,linkedFiles=new Map(),kind='drawer',family='all',height='all',depth='3',view='front',dims=true,magnet=true,history=[],future=[],drag=null,box=[-120,-480,650,570],homeBox=[-120,-480,650,570],bomTab='parts',toastTimer,exporting=false;
 function toast(message){$('toast').textContent=message;$('toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').classList.remove('show'),4000);}
 function sample(){return {version:1,title:'我的收纳工作台',items:[{id:'base',model:'d-L3-4',x:0,y:0,color:COLORS[0],roof:'Table'},{id:'middle',model:'d-L3-1',x:0,y:192,color:COLORS[1],roof:'Table'},{id:'top-a',model:'d-S3-2',x:0,y:240,color:COLORS[0],roof:'Table'},{id:'top-b',model:'d-S3-2',x:164.8,y:240,color:COLORS[2],roof:'Table'}],extras:[],overrides:{}};}
 function checkpoint(){const before=JSON.stringify(state);checkpointBackup={before,future:[...future]};history.push(before);if(history.length>60)history.shift();future=[];}
@@ -262,7 +262,7 @@ function renderStats(){
  const notes=[];if(e.missingFiles)notes.push('有 '+e.missingFiles+' 种模型缺少可用记录，上述数字仅为已知部分。');if(e.supportCopies)notes.push(e.supportCopies+' 份模型文件标注需开启支撑，当前未计额外支撑。');if(e.autoSupportCopies)notes.push(e.autoSupportCopies+' 份特殊分件已开启自动支撑，相关耗材与时间已计入。');if(e.estimateOnlyCopies)notes.push(e.estimateOnlyCopies+' 份整件在当前方向下超出 H2D 范围，已用相同速度的虚拟区域估算，需调整方向、拆分或换机。');if(e.materialMismatchCopies)notes.push(e.materialMismatchCopies+' 份 TPU 专用件目前按 PLA 基准估算。');
  $('estimateNotice').hidden=!notes.length;$('estimateNotice').textContent=notes.join(' ');renderPrinters(bom);
 } 
-function connectionUI(){const connected=local||linkedFiles.size>0;$('libDot').style.background=connected?'#809974':'#cfaa70';$('libStatus').textContent=local?'本机模型库已连接':connected?'已连接本地文件夹':'模型索引已就绪';$('libDetail').textContent=local?`${cat.stlCount} 个 STL · 无需上传`:connected?`${linkedFiles.size} 个可读取文件 · 仅本地读取`:'打包前选择原始模型文件夹';$('connectLibrary').innerHTML=connected?'重新选择模型文件夹 <span>↗</span>':'连接模型文件夹 <span>↗</span>';}
+function connectionUI(){const connected=local||linkedFiles.size>0,missingLibrary=localService&&!local,libraryPath=libraryInfo?.archivePath||libraryInfo?.libraryPath||libraryInfo?.expectedArchivePath||'0974-VAULT模块化收纳系统.rar',available=libraryInfo?.stlAvailable,total=libraryInfo?.stlTotal,partial=local&&total>0&&available<total,reason=libraryInfo?.reason;$('libDot').style.background=connected?(partial?'#cfaa70':'#809974'):'#cfaa70';$('libStatus').textContent=local?(partial?'本机模型库已连接 · 旧版兼容':'本机模型库已连接'):missingLibrary?'本机服务已启动 · 模型库压缩包不可用':connected?'已连接本地文件夹':'模型索引已就绪';$('libStatus').title=libraryPath;$('libDetail').textContent=local?(partial?`${available}/${total} 个 STL 可用 · 缺 ${total-available} 个 · 按需解压`:`${cat.stlCount} 个 STL · 按需解压`):missingLibrary?(reason==='missing'?`未找到 ${libraryInfo?.expectedArchivePath||libraryPath}`:reason==='no-extractor'?'缺少解压工具（Bandizip/7-Zip/WinRAR）':reason==='corrupt'?'压缩包无法读取或已损坏':'压缩包中没有 VAULT 模型'):connected?`${linkedFiles.size} 个可读取文件 · 仅本地读取`:'打包前选择原始模型文件夹';$('libDetail').title=libraryInfo?.error||libraryPath;$('connectLibrary').innerHTML=connected?'重新选择模型文件夹 <span>↗</span>':'连接模型文件夹 <span>↗</span>';}
 function renderBOM(){
  const b=makeBOM(state,cat),warnings=validate(state.items,lookup);$('bomSummary').textContent=`${state.items.length} 个模块 · ${b.parts.length} 种模型 · ${b.copies} 份 STL · 合并打包约 ${size(b.bytes)}`;$('warningCount').textContent=warnings.length?`(${warnings.length})`:'';$('bomEstimate').textContent=estimateText(estimateFor(b))+' · '+estimateSummary(estimateFor(b));
  if(bomTab==='hardware')$('bomBody').innerHTML=`<table class="bom-table"><thead><tr><th>紧固件 · 按原说明预估</th><th>数量</th></tr></thead><tbody>${b.hardware.map(h=>`<tr><td><strong>${esc(h.name)}</strong></td><td>${h.qty}</td></tr>`).join('')}</tbody></table><p class="notice">改装配件所需额外螺丝、杆件和轴承请对照原版说明另计。开启更多安装配件后，此表不会自动推算其五金。</p>`;
@@ -276,10 +276,17 @@ function exportSVG(){const b=bounds(state.items,lookup),w=Math.max(b.width+130,5
 function exportCSV(){const b=makeBOM(state,cat);return csv([['中文部件名称','原文件名','STL 打印份数','用途','原始路径','单份耗材g','单份时间秒','合计耗材g','合计时间秒','切片状态','说明','STL实际外形mm','检查打印机','打印机范围mm','尺寸检查'],...b.parts.map(p=>{const r=estimates?.records?.[p.path],known=r?.status==='ok';return [partName(p),p.name,p.qty,p.role,p.path,known?r.grams:'',known?r.seconds:'',known?(r.grams*p.qty).toFixed(2):'',known?r.seconds*p.qty:'',estimateState(p.path),[p.note,r?.estimateOnly?r.envelopeNote:'',r?.generatedSupports?r.supportNote:r?.needsSupport?'文件标注需支撑，当前未计额外支撑':'',r?.materialMismatch?'TPU 专用件按 PLA 估算':''].filter(Boolean).join('；'),dimensionsText(geometry?.records?.[p.path]?.size),chosenPrinter()?chosenPrinter().brand+' '+chosenPrinter().name:'',dimensionsText(chosenPrinter()?.volume),fitLabel(fitPart(p.path,chosenPrinter(),geometry,printerSettings).status)];})]);}
 function estimateSnapshot(bom){return {profile:estimates?.profile||null,updatedAt:estimates?.updatedAt||null,summary:estimateFor(bom),printerCompatibility:{checkedAt:printerData?.checkedAt,settings:{...printerSettings},result:compatibility(bom)},parts:bom.parts.map(p=>({path:p.path,qty:p.qty,estimate:estimates?.records?.[p.path]||null}))};}
 function showExport(){if(!state.items.length&&!state.extras.length)return toast('请先添加模块或配件');if(!$('exportDialog').open)$('exportDialog').showModal();renderExport();}
+function kitUnavailableMessage(){
+ const path=libraryInfo?.archivePath||libraryInfo?.libraryPath||libraryInfo?.expectedArchivePath||'0974-VAULT模块化收纳系统.rar';
+ if(!localService)return '整合 3MF 需要本机服务：请双击项目目录中的“启动工作台.bat”（macOS 为“启动工作台.command”）启动后刷新本页；第一项仍可直接读取浏览器所选目录打包 STL。';
+ if(libraryInfo?.error)return `本机服务已启动，但模型库压缩包不可用：${libraryInfo.error} 第一项仍可读取浏览器所选目录打包 STL。`;
+ return `本机服务已启动，但读取模型库压缩包失败：${path}。请确认压缩包名为“0974-VAULT模块化收纳系统.rar”并放在该位置，然后刷新页面。第一项仍可读取浏览器所选目录打包 STL。`;
+}
 function renderExport(){
  const b=makeBOM(state,cat),kits=$$('input[name=exportMode]').find(r=>r.checked).value==='kits',w=validate(state.items,lookup);
  let packagePlan,error='';if(kits)try{packagePlan=moduleExport(state,cat,customColours);}catch(e){error=e.message;}
- if(kits&&!local)error='整合 3MF 需通过项目内“启动工作台.command”打开本机服务生成；第一项可直接读取浏览器所选目录打包 STL。';
+ if(kits&&!local)error=kitUnavailableMessage();
+ if(kits&&local&&libraryInfo?.missingStl?.length){const miss=[...new Set(b.parts.filter(p=>libraryInfo.missingStl.includes(p.path)).map(p=>p.name))];if(miss.length)error=`模型库压缩包缺少 ${miss.slice(0,3).join('、')}${miss.length>3?' 等':''}，无法生成该组合的 3MF；请更新到新版模型库压缩包，或改用不依赖这些零件的模块。`;}
  if(kits&&!state.items.length)error='先添加组合模块后可输出整合 3MF；仅有备用件时请使用第一项。';
  $('exportSummary').textContent=`${b.parts.length} 种模型 · ${b.copies} 份 STL · ${estimateText(estimateFor(b))}`;
  $('exportSize').textContent=kits?(packagePlan?`${packagePlan.groups.length} 份整合工程 · 共打印 ${packagePlan.count} 套；体积生成后显示`:'按完整模块配方生成 3MF'):'预计模型体积 '+size(local?b.bytes:sourceBytes(b,false));
@@ -293,7 +300,7 @@ function renderExport(){
 function progress(n,total,name){$('progressBar').style.width=Math.min(100,100*n/Math.max(1,total))+'%';$('progressText').textContent=`${size(n)} / ${size(total)} · ${name||''}`;}
 async function performExport(){
  if(exporting)return;const b=makeBOM(state,cat),kits=$$('input[name=exportMode]').find(r=>r.checked).value==='kits',copies=false;
- let packagePlan;if(kits)try{if(!local)throw Error('整合 3MF 需通过本机启动服务生成');packagePlan=moduleExport(state,cat,customColours);}catch(error){toast(error.message);return;}
+ let packagePlan;if(kits)try{if(!local)throw Error(kitUnavailableMessage());packagePlan=moduleExport(state,cat,customColours);}catch(error){toast(error.message);return;}
  if(!local&&!linkedFiles.size){$('folderInput').click();return;}
  // Validate every file before opening the save dialog or writing any bytes.
  const entries=packEntries(b,copies);
@@ -302,7 +309,7 @@ async function performExport(){
  try{
   if(!local&&window.showSaveFilePicker){const handle=await showSaveFilePicker({suggestedName:planName()+'.zip',types:[{description:'ZIP 压缩包',accept:{'application/zip':['.zip']}}]});writable=await handle.createWritable();}
   const total=local?(copies?b.copyBytes:b.bytes):sourceBytes(b,copies);
-  if(!local&&!writable&&total>400e6)throw Error('当前浏览器不支持直接写入大文件。请使用 Chrome / Edge，或运行项目内“启动工作台.command”后打包。');
+  if(!local&&!writable&&total>400e6)throw Error('当前浏览器不支持直接写入大文件。请使用 Chrome / Edge，或双击项目目录中的“启动工作台.bat”（macOS 为“启动工作台.command”）启动本机服务后打包。');
   exporting=true;renderExport();$('exportProgress').hidden=false;progress(0,total,'准备文件');
   if(local){
    const r=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({parts:b.parts.map(p=>({path:p.path,qty:p.qty,note:p.note})),copies,...(kits?{mode:'kits',kitGroups:packagePlan.groups,extraParts:packagePlan.extras}:{}),plan:snapshot,hardware:b.hardware,svg,estimate:estimateSnapshot(b),manifestCSV:exportCSV()})});const j=await r.json();if(!r.ok)throw Error(j.error||'打包失败');
@@ -366,7 +373,7 @@ function bindPaletteControls(){
 }
 function bind(){
  bindPaletteControls();
- $('stackPreviewBtn').disabled=!previewAvailable;$('stackPreviewBtn').title=previewAvailable?'按当前布局查看真实三维装配':'通过本机服务打开后可使用真实三维预览';$('stackPreviewBtn').onclick=()=>setCanvasMode(canvasMode==='2d'?'3d':'2d');
+ $('stackPreviewBtn').disabled=!previewAvailable;$('stackPreviewBtn').title=previewAvailable?'按当前布局查看真实三维装配':(localService?(libraryInfo?.ready?'本机模型库已连接，但当前组合缺少所需模型文件，补齐后可使用真实三维预览':'模型库压缩包不可用，恢复后可使用真实三维预览'):'通过本机服务打开后可使用真实三维预览');$('stackPreviewBtn').onclick=()=>setCanvasMode(canvasMode==='2d'?'3d':'2d');
  bindRandomLayout();
  $('allDrawersGrid').onchange=e=>applyBulkAccessory('grid',e.target.checked);
  $('allDrawersRails').onchange=e=>applyBulkAccessory('rails',e.target.checked);
@@ -433,7 +440,9 @@ async function init(){try{const r=await fetch('catalog.json?revision=aligned-hol
  try{const saved=localStorage.getItem(KEY);state=saved?validatePlan(JSON.parse(saved),cat):sample();}catch{state=sample();toast('上次方案无法读取，已载入示例');}
  $('projectTitle').value=state.title;
  try{const responses=await Promise.all([fetch('printers.json?revision=other-printers-1',{cache:'no-store'}),fetch('geometry.json')]);if(responses.some(r=>!r.ok))throw Error('打印机数据不可用');[printerData,geometry]=await Promise.all(responses.map(r=>r.json()));if(printerSettings.id!=='custom'&&!printerData.printers.some(p=>p.id===printerSettings.id))printerSettings.id='h2d';printerSettings.margin=[0,3,5].includes(printerSettings.margin)?printerSettings.margin:0;printerSettings.reorient=printerSettings.reorient===true;$('printerSelect').innerHTML=printerGroups().map(brand=>`<optgroup label="${esc(brand)}">${printerData.printers.filter(p=>printerGroup(p)===brand).map(p=>`<option value="${p.id}">${esc(printerLabel(p))}</option>`).join('')}</optgroup>`).join('')+'<optgroup label="自定义"><option value="custom">自定义打印机</option></optgroup>';$('printerSelect').value=printerSettings.id;syncCustomPrinterInputs();$('printerMargin').value=printerSettings.margin;$('printerReorient').checked=printerSettings.reorient;}catch(e){toast(e.message);}
- try{const res=await fetch('/api/status');if(res.ok){const status=await res.json();local=status.local&&status.ready;previewAvailable=local;}}catch{}
+ try{const res=await fetch('/api/status');if(res.ok){const status=await res.json();libraryInfo=status;localService=status.local===true;local=status.local&&status.ready;previewAvailable=local;}}catch{}
+ if(localService&&local&&libraryInfo?.stlAvailable<libraryInfo?.stlTotal)setTimeout(()=>toast(`已读取模型库压缩包（${libraryInfo.stlAvailable}/${libraryInfo.stlTotal} 个 STL 可用）：所需文件按需解压；翻盖箱与多数功能可用，抽屉导轨已自动兼容；隔板等缺失文件会给出提示`),400);
+ if(localService&&!local&&libraryInfo?.error)setTimeout(()=>toast(libraryInfo.error),500);
  try{const response=await fetch('measurements.json?revision=stack-dimensions-1',{cache:'no-store'});if(response.ok)measurements=await response.json();}catch{}
  $('workbench3d').addEventListener('stack-measured',async event=>{
   try{const {measureAssembly}=await import('./assembly-measurements.mjs?revision=stack-dimensions-1');

@@ -2,7 +2,8 @@
 """Create local display-only meshes using NumPy and quadric simplification."""
 import json, math, sys, struct
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools/vendor"))
+# 项目内置的 vendor 仅包含 macOS/Python 3.9 的编译扩展；优先使用本机已安装的版本，vendor 仅作回退。
+sys.path.append(str(Path(__file__).resolve().parents[1]/"tools/vendor"))
 import numpy as np
 from preview_landmarks import planes,circular_holes,runner_ports,label_pocket
 from preview_normals import crease_mesh

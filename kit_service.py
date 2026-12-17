@@ -4,10 +4,13 @@
 from pathlib import Path
 from collections import OrderedDict
 from xml.sax.saxutils import escape, quoteattr
-import csv, gzip, hashlib, io, json, math, re, shutil, struct, threading, time, zipfile
+import csv, gzip, hashlib, io, json, math, os, re, shutil, struct, threading, time, zipfile
 
 BASE = Path(__file__).resolve().parent
-LIB = BASE.parent / '261021_VAULT_USSA_S'
+import vault_library
+from vault_library import LibraryUnavailable
+# 模型库来源：仅识别“0974-VAULT模块化收纳系统”压缩包，按需解压到 tmp/library，不再读取解压好的模型文件夹。
+LIB = vault_library.LIBRARY
 CAT = json.loads((BASE / 'dist/catalog.json').read_text())
 MODULES = {m['id']: m for m in CAT['modules']}
 FILES = {f['path']: f for f in CAT['files']}
@@ -15,13 +18,85 @@ GEO = json.loads((BASE / 'dist/geometry.json').read_text())['records']
 PALETTE = json.loads((BASE / 'dist/palette.json').read_text())
 NAMES = json.loads((BASE / 'dist/part-names.json').read_text())
 ESTIMATES = json.loads((BASE / 'dist/estimates.json').read_text())['records']
-VERSION = 3
+VERSION = 4
 MESH_VERSION = 1
 ROOT = BASE / 'kits'
 JOBS = {}
 LOCK = threading.Lock()
 GENERATOR = threading.Semaphore(1)
 CORE = 'http://schemas.microsoft.com/3dmanufacturing/core/2015/02'
+
+_RUNNERS = '01. DRAWERS/07. Universal/Runners/'
+
+def legacy_source(path):
+    """旧版 261020 模型库把成对导轨合并为双件 STL；返回 (实际相对路径, 每文件件数) 或 None。"""
+    if not path.startswith(_RUNNERS): return None
+    tail = path[len(_RUNNERS):]
+    m = re.fullmatch(r'XL Runners/x([3-7]) Runner (Guide|Slide) XL\.stl', tail)
+    if m:
+        alt = f'{_RUNNERS}XL{m.group(1)} Runner {m.group(2)}s.stl'
+        if LIB.resolve(alt): return alt, 2
+        return None
+    m = re.fullmatch(r'x([3-7]) Runner (Guide|Slide)\.stl', tail)
+    if m:
+        alt = f'{_RUNNERS}x{m.group(1)} Runner {m.group(2)}s.stl'
+        if LIB.resolve(alt): return alt, 2
+    return None
+
+def lookup_source(path):
+    """在压缩包索引中定位零件：返回 (实际相对路径, 每文件包含件数)，不触发解压。"""
+    LIB.require()
+    direct = LIB.resolve(path)
+    if direct: return direct
+    legacy = legacy_source(path)
+    if legacy: return legacy
+    raise FileNotFoundError(path)
+
+def source_path(path):
+    """返回 (已按需解压到本地缓存的 STL 路径, 每文件包含件数)。"""
+    actual, pack = lookup_source(path)
+    return LIB.materialize(actual), pack
+
+def ensure_rows(rows):
+    """一次性把整组零件从压缩包解压到缓存，减少解压工具调用次数。"""
+    LIB.require()
+    actual = [lookup_source(row['path'])[0] for row in rows]
+    if actual: LIB.materialize_many(actual)
+
+def missing_rows(rows):
+    missing = []
+    for row in rows:
+        try: lookup_source(row['path'])
+        except FileNotFoundError:
+            name = Path(row['path']).name
+            if name not in missing: missing.append(name)
+    return missing
+
+def missing_message(missing, more=''):
+    hint = ('压缩包内的模型库为旧版（%s），完全支持需更新到含 261021_VAULT_USSA_S 的压缩包；已包含的其他模块仍可使用' % LIB.library_name
+            if LIB.library_name != '261021_VAULT_USSA_S' else '请检查压缩包是否完整')
+    listed = '、'.join(missing[:5]) + (' 等' if len(missing) > 5 else '')
+    return f'模型库压缩包缺少文件：{listed}。{hint}。{more}'
+
+_BOUNDS = {}
+def apply_legacy_geometry(rows):
+    """旧版双件合并 STL 的实际外形大于索引中的单件尺寸，排盘前改用真实包围盒。"""
+    for row in rows:
+        if row.get('pack', 1) <= 1: continue
+        source = source_path(row['legacySource'])[0]
+        stat = source.stat(); key = (str(source), stat.st_size, stat.st_mtime_ns)
+        if key not in _BOUNDS:
+            import numpy as np
+            with source.open('rb') as stream: header = stream.read(84)
+            count = struct.unpack('<I', header[80:84])[0]
+            dtype = np.dtype([('n', '<f4', (3,)), ('v', '<f4', (3, 3)), ('a', '<u2')])
+            raw = np.memmap(source, mode='r', dtype=dtype, offset=84, shape=(count,))
+            points = raw['v'].reshape(-1, 3)
+            _BOUNDS[key] = (points.min(axis=0).astype(float).tolist(), points.max(axis=0).astype(float).tolist())
+            del raw
+        low, high = _BOUNDS[key]
+        row['min'], row['max'] = low, high
+        row['size'] = [round(high[0] - low[0], 3), round(high[1] - low[1], 3), round(high[2] - low[2], 3)]
 
 def specification(payload):
     if not isinstance(payload, dict):raise ValueError('请求需为对象')
@@ -70,13 +145,21 @@ def recipe(spec):
             if slot is None: raise ValueError('缺少部件配色规则：' + p['role'])
             rows[p['path']] = {**p, 'name': NAMES[p['path']], 'slot': slot,
                                 'colour': spec['colours'][slot], 'size': GEO[p['path']]['size']}
-    return list(rows.values())
+    result = list(rows.values())
+    for row in result:
+        legacy = legacy_source(row['path'])
+        if legacy:
+            row['pack'] = legacy[1]
+            row['legacySource'] = legacy[0]
+    return result
 
 def cache_key(spec, rows):
+    missing = missing_rows(rows)
+    if missing: raise ValueError(missing_message(missing))
     sources = []
     for row in rows:
-        stat = (LIB / row['path']).stat()
-        sources.append([row['path'], row['qty'], row['slot'], stat.st_size, stat.st_mtime_ns])
+        stat = source_path(row['path'])[0].stat()
+        sources.append([row['path'], row['qty'], row['slot'], stat.st_size, stat.st_mtime_ns, row.get('pack', 1)])
     return hashlib.sha256(json.dumps([VERSION, spec, sources], sort_keys=True).encode()).hexdigest()[:24]
 
 def code(m):
@@ -102,13 +185,16 @@ def link_default_project(spec,target):
     link=folder/filename(spec)
     if link.is_symlink():link.unlink()
     elif link.exists():return
-    import os
-    link.symlink_to(os.path.relpath(target,folder))
+    try:
+        link.symlink_to(os.path.relpath(target,folder))
+    except OSError:
+        # Windows 未开启开发者模式时无法创建符号链接；整理目录只是便利副本，不影响 3MF 生成。
+        pass
 
 def mesh_cache(path, update):
     # A deduplicated float32 vertex table retains all original facets and winding.
     import numpy as np
-    source = LIB / path
+    source = source_path(path)[0]
     stat = source.stat()
     key = hashlib.sha256(f'{MESH_VERSION}:{path}:{stat.st_size}:{stat.st_mtime_ns}'.encode()).hexdigest()[:24]
     folder = ROOT / 'meshes'; folder.mkdir(parents=True, exist_ok=True)
@@ -151,7 +237,7 @@ def arrange(rows):
     plates = []
     slot_order = [s['id'] for s in PALETTE['slots']]
     for slot in slot_order:
-        instances = [(row, n) for row in rows if row['slot'] == slot for n in range(row['qty'])]
+        instances = [(row, n) for row in rows if row['slot'] == slot for n in range((row['qty'] + row.get('pack', 1) - 1) // row.get('pack', 1))]
         instances.sort(key=lambda x: -x[0]['size'][0]*x[0]['size'][1])
         for row, copy in instances:
             sx, sy, sz = row['size']
@@ -209,6 +295,9 @@ def write_project(target, spec, rows, meshes, update, context=None):
               'notes':['原始尺寸不缩放；只做平面90度旋转和位置平移。','这是未切片的模型工程，不含打印G-code。',
                        '按同色分盘；超界零件单独保留并标记，仍需在切片器调整方向或拆分。',
                        '需支撑的零件已设置开启支撑；支撑位置、打印朝向和材料槽映射请在切片器核对。']}
+    if any(r.get('pack',1)>1 for r in rows):
+        manifest['legacyLibraryCompatibility'] = True
+        manifest['notes'].append('旧版模型库兼容：导轨使用原版双件合并 STL（每个文件含 2 件），打印件数与索引份数一致。')
     if 'layout' in context:manifest['layout']=context['layout']
     object_id=2
     for index,plate in enumerate(plates):
@@ -217,9 +306,10 @@ def write_project(target, spec, rows, meshes, update, context=None):
         slot=slots[plate['slot']]
         for item in plate['items']:
             row=item['row'];oid=object_id;object_id+=1;mid=meshes_by_path[row['path']]
-            name=row['name']+f" [{item['copy']+1}/{row['qty']}]"
+            copies=max(1,(row['qty']+row.get('pack',1)-1)//row.get('pack',1))
+            name=row['name']+f" [{item['copy']+1}/{copies}]"
             wrappers.append(f'<object id="{oid}" type="model" name={quoteattr(name)}><components><component objectid="{mid}"/></components></object>')
-            low,high=GEO[row['path']]['min'],GEO[row['path']]['max']
+            low,high=row.get('min',GEO[row['path']]['min']),row.get('max',GEO[row['path']]['max'])
             if item['rot']:
                 transform=f"0 1 0 -1 0 0 0 0 1 {px+item['x']+high[1]:.9g} {py+item['y']-low[0]:.9g} {-low[2]:.9g}"
             else:
@@ -289,8 +379,28 @@ def generate(jobid,spec,rows,target):
     except Exception as exc:
         job.update(status='error',error=str(exc))
 
+def library_error():
+    """模型库压缩包可用时返回 None，否则返回面向用户的中文错误信息。"""
+    try:
+        LIB.require(); return None
+    except LibraryUnavailable as exc:
+        return str(exc)
+
+def require_library():
+    LIB.require()
+
+def library_missing_message():
+    return library_error() or '模型库压缩包不可用'
+
 def request(payload):
-    spec=specification(payload);rows=recipe(spec);ident=cache_key(spec,rows)
+    spec=specification(payload)
+    require_library()
+    rows=recipe(spec)
+    missing=missing_rows(rows)
+    if missing:raise ValueError(missing_message(missing,'可在尺寸总览中改用不需要这些零件的模块。'))
+    ensure_rows(rows)
+    apply_legacy_geometry(rows)
+    ident=cache_key(spec,rows)
     folder=ROOT/'cache';folder.mkdir(parents=True,exist_ok=True);target=folder/(ident+'.3mf')
     with LOCK:
         if ident in JOBS and JOBS[ident]['status']!='error':return JOBS[ident]

@@ -22,3 +22,5 @@ S3F1切片器配色验证.png
 dist/preview-assets/
 *.gcode
 *.log
+# 用户在项目目录导出的方案文件（属于个人数据，不随仓库发布）
+*.vault.json

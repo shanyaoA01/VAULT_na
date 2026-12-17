@@ -9,15 +9,32 @@ import divider_service
 import workbench_export
 import preview_service
 BASE=Path(__file__).resolve().parent
-LIB=BASE.parent/'261021_VAULT_USSA_S'
+LIB=kit_service.LIB
 CAT=json.loads((BASE/'dist/catalog.json').read_text())
 FILES={f['path']:f for f in CAT['files']}
+STLS=[f['path'] for f in CAT['files'] if f['path'].lower().endswith('.stl')]
+def library_status():
+ info=LIB.status()
+ if info['ready']:
+  missing=[]
+  for rel in STLS:
+   try:kit_service.lookup_source(rel)
+   except FileNotFoundError:missing.append(rel)
+  info.update(stlTotal=len(STLS),stlAvailable=len(STLS)-len(missing),missingStl=missing)
+  if not info['stlAvailable']:
+   info.update(ready=False,reason='empty',error=f"模型库压缩包中没有找到程序所需的任何 STL 模型：{info['archivePath']}。请确认压缩包内容完整。")
+ else:
+  info.update(stlTotal=len(STLS),stlAvailable=0,missingStl=[])
+ info.update(local=True,stlCount=CAT['stlCount'])
+ return info
 JOBS={}; LOCK=threading.Lock()
 EXPORT=BASE/'exports'
 def secure_file(rel):
  if rel not in FILES:raise ValueError('Unknown library file')
- p=(LIB/rel).resolve()
- if not p.is_relative_to(LIB.resolve()) or not p.is_file():raise ValueError('Library file unavailable')
+ try:p=kit_service.source_path(rel)[0].resolve()
+ except FileNotFoundError:raise ValueError('Library file unavailable')
+ cache=kit_service.LIB.cache_root.resolve()
+ if not p.is_relative_to(cache) or not p.is_file():raise ValueError('Library file unavailable')
  return p
 
 def run_export(jobid,payload):
@@ -80,10 +97,14 @@ class Handler(SimpleHTTPRequestHandler):
   return host in ['127.0.0.1','localhost'] and (not origin or origin in [f'http://127.0.0.1:{self.server.server_port}',f'http://localhost:{self.server.server_port}'])
  def json(self,data,status=200):
   raw=json.dumps(data,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(raw)
+ def library_error(self):
+  message=kit_service.library_error()
+  if not message:return False
+  self.json({'error':message},400);return True
  def do_GET(self):
   if not self.trusted():return self.json({'error':'Loopback origin required'},403)
   path=urlparse(self.path).path
-  if path=='/api/status':return self.json({'local':True,'libraryName':LIB.name,'stlCount':CAT['stlCount'],'ready':LIB.is_dir()})
+  if path=='/api/status':return self.json(library_status())
   if path.startswith('/api/preview-job/'):
    j=preview_service.JOBS.get(path.rsplit('/',1)[-1]);return self.json(preview_service.public(j) if j else {'error':'Job not found'},200 if j else 404)
   if path.startswith('/api/kit-job/'):
@@ -108,6 +129,7 @@ class Handler(SimpleHTTPRequestHandler):
    return
   if path.startswith('/api/file/'):
    try:p=secure_file(unquote(path[len('/api/file/'):]))
+   except kit_service.LibraryUnavailable as exc:return self.json({'error':str(exc)},400)
    except ValueError:return self.json({'error':'Unknown file'},404)
    self.send_response(200);self.send_header('Content-Length',str(p.stat().st_size));self.send_header('Content-Type','application/pdf' if p.suffix.lower()=='.pdf' else 'application/octet-stream');self.end_headers()
    with p.open('rb') as f:shutil.copyfileobj(f,self.wfile,1024*1024)
@@ -115,6 +137,7 @@ class Handler(SimpleHTTPRequestHandler):
   return super().do_GET()
  def do_POST(self):
   if not self.trusted():return self.json({'error':'Loopback origin required'},403)
+  if self.library_error():return
   if self.path=='/api/preview':
    try:
     length=int(self.headers.get('Content-Length','0'))

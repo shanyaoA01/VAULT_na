@@ -87,6 +87,10 @@ def generate(job,spec,rows):
 
 def request(payload):
     spec=specification(payload);rows=recipe(spec)
+    kits.require_library()
+    missing=kits.missing_rows(rows)
+    if missing:raise ValueError(kits.missing_message(missing,'官方隔板 3MF 需要包含新版 Grid Dividers 文件的模型库压缩包。'))
+    kits.ensure_rows(rows)
     ident='dividers-'+hashlib.sha256(json.dumps([VERSION,kits.VERSION,spec,kits.cache_key(spec,rows)],sort_keys=True).encode()).hexdigest()[:24]
     folder=kits.ROOT/'cache';folder.mkdir(parents=True,exist_ok=True);target=folder/(ident+'.3mf')
     with kits.LOCK:

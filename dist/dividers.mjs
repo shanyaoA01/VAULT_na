@@ -107,7 +107,7 @@ $('download3mf').onclick=async()=>{
  busy=true;bom();$('exportDownload').hidden=true;const snapshot=clone(state),title=key(snapshot.spec);let completed=null;
  $('exportStatus').textContent=title+' · 正在准备隔板 3MF…';
  try{
-  const status=await fetch('/api/status');if(!status.ok||!(await status.json()).ready)throw Error('请使用本机启动入口打开页面；整合 3MF 需要本机服务及原始模型库');
+  const status=await fetch('/api/status');if(!status.ok||!(await status.json()).ready)throw Error('请使用本机启动入口打开页面；整合 3MF 需要本机服务及模型库压缩包');
   const response=await fetch('/api/divider-3mf',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan:snapshot,colours:readPalette()})});
   if(!(response.headers.get('content-type')||'').includes('application/json'))throw Error('请重新启动本机服务后重试');
   let job=await response.json();if(!response.ok)throw Error(job.error||'3MF 生成失败');
